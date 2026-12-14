@@ -24,6 +24,9 @@ _SELECTED_OUTLINE = "#4da3ff"
 _SELECTED_TEXT_OUTLINE = "#ffd34d"
 _OUTSIDE_CANVAS_FILL = "#e6e6e6"
 _LABEL_FONT = ("Segoe UI", 9, "bold")
+_HANDLE = 5  # Half the size, in screen pixels, of the squares on a selected layer's corners.
+_MIN_SIZE = 16  # Smallest tile, in output pixels, that a corner drag can make.
+_CORNER_CURSORS = {(0, 0): "size_nw_se", (1, 1): "size_nw_se", (1, 0): "size_ne_sw", (0, 1): "size_ne_sw"}
 _STILL_HEIGHT = 540
 _REMEMBERED_STILLS = 40
 
@@ -38,7 +41,9 @@ class PreviewPane(ttk.Frame):
 
     Clicking a layer reports it through ``on_select`` (None for a click on
     nothing). With "Allow Dragging" ticked, dragging a layer moves it in the
-    project and then calls ``on_move``. Which kinds of layer react to the mouse,
+    project and then calls ``on_move``; dragging a corner square of the
+    selected tile or video resizes the tile (keeping its shape unless Shift is
+    held), which is how a small picture-in-picture is made. Which kinds of layer react to the mouse,
     the zoom level and whether tile names are drawn are the pane's own business.
     """
 
@@ -67,6 +72,9 @@ class PreviewPane(ttk.Frame):
         # Everything under the pointer can be found here: (kind, index, x1, y1, x2, y2), bottom-most first.
         self._hit_boxes: list[tuple[str, int, int, int, int, int]] = []
         self._dragging: tuple[str, int, int, int] | None = None  # kind, index, grab offset x, y
+        # While a corner is dragged: (kind, index, tile index, corner (0|1, 0|1), box x, y, w, h at the press).
+        self._resizing: tuple[str, int, int, tuple[int, int], int, int, int, int] | None = None
+        self._video_tiles: dict[int, int] = {}  # Video index -> index of the tile it is drawn in.
         self._press_xy = (0, 0)
         self._drag_started = False
         self._thumbnails: dict[str, Image.Image | None] = {}
@@ -87,7 +95,7 @@ class PreviewPane(ttk.Frame):
         ttk.Combobox(
             header, state="readonly", values=list(_PICKABLE_KINDS), textvariable=self._pickable, width=14
         ).pack(side="left")
-        ttk.Checkbutton(header, text="Allow Dragging", variable=self._allow_drag).pack(side="left", padx=(8, 0))
+        ttk.Checkbutton(header, text="Allow Dragging", variable=self._allow_drag, command=self._draw).pack(side="left", padx=(8, 0))
         ttk.Checkbutton(header, text="Hide Tile Names", variable=self._hide_tile_names, command=self._draw).pack(
             side="left", padx=(8, 0)
         )
@@ -106,7 +114,8 @@ class PreviewPane(ttk.Frame):
         self._canvas.configure(xscrollcommand=x_scroll.set, yscrollcommand=y_scroll.set)
         self._canvas.bind("<Button-1>", self._handle_press)
         self._canvas.bind("<B1-Motion>", self._handle_drag)
-        self._canvas.bind("<ButtonRelease-1>", lambda _e: setattr(self, "_dragging", None))
+        self._canvas.bind("<ButtonRelease-1>", self._handle_release)
+        self._canvas.bind("<Motion>", self._handle_hover)
         self._canvas.bind("<Configure>", self._handle_resize)
 
     def refresh(self, selection: Selection) -> None:
@@ -180,6 +189,7 @@ class PreviewPane(ttk.Frame):
             return
 
         tile_boxes, video_boxes, text_boxes = [], [], []
+        self._video_tiles = {}
         show_names = not self._hide_tile_names.get()
         slots = self._slots()
         self._stills.want([(slot.video.media.path, slot.frame_sec) for slot in slots if _has_moment(slot)])
@@ -197,6 +207,7 @@ class PreviewPane(ttk.Frame):
             x1, y1, x2, y2 = box(slot.x, slot.y, slot.tile.w, slot.tile.h)
             video_index = next(i for i, video in enumerate(project.videos) if video is slot.video)
             video_boxes.append(("video", video_index, x1, y1, x2, y2))
+            self._video_tiles[video_index] = slot.index
             photo = self._picture_of(slot, x2 - x1, y2 - y1)
             if photo is not None:
                 canvas.create_image(x1, y1, image=photo, anchor="nw")
@@ -227,6 +238,10 @@ class PreviewPane(ttk.Frame):
                     canvas.create_rectangle(x1 - 2, y1 - 2, x2 + 2, y2 + 2, outline=_SELECTED_TEXT_OUTLINE, width=2)
                 else:
                     canvas.create_rectangle(x1 + 2, y1 + 2, x2 - 2, y2 - 2, outline=_SELECTED_OUTLINE, width=3)
+        for _corner, x, y in self._corners():
+            canvas.create_rectangle(
+                x - _HANDLE, y - _HANDLE, x + _HANDLE, y + _HANDLE, fill="white", outline=_SELECTED_OUTLINE, width=2
+            )
 
         self._draw_frame_around_output(box, total_w, total_h)
 
@@ -279,11 +294,46 @@ class PreviewPane(ttk.Frame):
 
     # --- mouse ----------------------------------------------------------------
 
+    def _corners(self) -> list[tuple[tuple[int, int], int, int]]:
+        """The resize squares of the selection, as (corner, screen x, screen y); none unless dragging is allowed."""
+        if not self._allow_drag.get() or self._playing is not None:
+            return []
+        for kind, index, x1, y1, x2, y2 in self._hit_boxes:
+            if (kind, index) == self._selection and kind in ("tile", "video"):
+                return [((cx, cy), (x1, x2)[cx], (y1, y2)[cy]) for cy in (0, 1) for cx in (0, 1)]
+        return []
+
+    def _corner_at(self, event: tk.Event) -> tuple[int, int] | None:
+        x, y = self._canvas.canvasx(event.x), self._canvas.canvasy(event.y)
+        for corner, cx, cy in self._corners():
+            if abs(x - cx) <= _HANDLE + 2 and abs(y - cy) <= _HANDLE + 2:
+                return corner
+        return None
+
+    def _handle_hover(self, event: tk.Event) -> None:
+        corner = self._corner_at(event) if self._resizing is None else self._resizing[3]
+        self._canvas.configure(cursor=_CORNER_CURSORS[corner] if corner else "")
+
+    def _handle_release(self, _event: tk.Event) -> None:
+        self._dragging = None
+        self._resizing = None
+
     def _handle_press(self, event: tk.Event) -> None:
         x, y = round(self._canvas.canvasx(event.x)), round(self._canvas.canvasy(event.y))
         self._dragging = None
+        self._resizing = None
         self._press_xy = (event.x, event.y)
         self._drag_started = False
+        corner = self._corner_at(event)
+        if corner is not None and self._selection is not None:
+            kind, index = self._selection
+            tile_index = index if kind == "tile" else self._video_tiles[index]
+            tile = self._project.tiles[tile_index]
+            bx, by = (tile.x, tile.y)
+            if kind == "video" and self._project.videos[index].position is not None:
+                bx, by = self._project.videos[index].position
+            self._resizing = (kind, index, tile_index, corner, bx, by, tile.w, tile.h)
+            return
         for kind in _PICKABLE_KINDS[self._pickable.get()]:
             # Later boxes were drawn on top, so they win.
             for box_kind, index, x1, y1, x2, y2 in reversed(self._hit_boxes):
@@ -294,6 +344,9 @@ class PreviewPane(ttk.Frame):
         self._on_select(None)
 
     def _handle_drag(self, event: tk.Event) -> None:
+        if self._resizing is not None:
+            self._resize(event)
+            return
         if self._dragging is None or not self._allow_drag.get():
             return
         if not self._drag_started:
@@ -312,6 +365,40 @@ class PreviewPane(ttk.Frame):
         else:
             self._project.texts[index].x, self._project.texts[index].y = x, y
         self._on_move()
+
+
+    def _resize(self, event: tk.Event) -> None:
+        kind, index, tile_index, corner, *box = self._resizing
+        scale, off_x, off_y, _, _ = self._layout()
+        pointer = ((self._canvas.canvasx(event.x) - off_x) / scale, (self._canvas.canvasy(event.y) - off_y) / scale)
+        keep_shape = not event.state & 0x0001  # Shift frees the shape.
+        x, y, w, h = resize_box(tuple(box), corner, pointer, keep_shape)
+        tile = self._project.tiles[tile_index]
+        tile.w, tile.h = w, h
+        if kind == "video" and self._project.videos[index].position is not None:
+            self._project.videos[index].position = (x, y)
+        else:
+            tile.x, tile.y = x, y
+        self._on_move()
+
+
+def resize_box(
+    box: tuple[int, int, int, int], corner: tuple[int, int], pointer: tuple[float, float], keep_shape: bool
+) -> tuple[int, int, int, int]:
+    """``box`` (x, y, w, h) with ``corner`` dragged to ``pointer``; the opposite corner stays put.
+
+    ``corner`` is (0 left | 1 right, 0 top | 1 bottom). With ``keep_shape`` the
+    box keeps its width-to-height ratio. It never gets smaller than _MIN_SIZE.
+    """
+    x, y, w, h = box
+    anchor_x, anchor_y = (x + w, x)[corner[0]], (y + h, y)[corner[1]]
+    new_w = max(_MIN_SIZE, abs(pointer[0] - anchor_x))
+    new_h = max(_MIN_SIZE, abs(pointer[1] - anchor_y))
+    if keep_shape:
+        ratio = max(new_w / w, new_h / h, _MIN_SIZE / min(w, h))
+        new_w, new_h = w * ratio, h * ratio
+    new_w, new_h = round(new_w), round(new_h)
+    return (anchor_x - new_w, anchor_x)[corner[0]], (anchor_y - new_h, anchor_y)[corner[1]], new_w, new_h
 
 
 def _has_moment(slot: Slot) -> bool:
