@@ -11,8 +11,8 @@ from video_combiner.project import AUDIO_MIX, AUDIO_NONE, Slot, VideoItem
 def compose(project: CombinerProject) -> list[str]:
     """FFmpeg arguments (inputs, filter graph, encoder settings) that render ``project`` as MP4.
 
-    Every tile is as long as the whole render: a video is black before it starts
-    and after it ends. Raises ``ValueError``, with a message for the user, when
+    A video shows only while it plays; elsewhere what lies under its tile shows
+    through (black when nothing does). Raises ``ValueError``, with a message for the user, when
     the project has nothing to render.
     """
     duration = project.duration
@@ -31,36 +31,23 @@ def compose(project: CombinerProject) -> list[str]:
             inputs += ["-i", slot.video.media.path]
 
     filters = [f"color=c=black:s={project.canvas_w}x{project.canvas_h}:r={fps}:d={total}[base]"]
+    canvas = "base"
+    # In list order, so later tiles are on top. A video shows only while it plays, so a tile on top
+    # never hides the one under it with black before its video starts or after it ends.
     for slot in slots:
-        w, h = max(1, slot.tile.w), max(1, slot.tile.h)
-        label = _video_label(slot)
         if slot.index not in playing:
-            filters.append(f"color=c=black:s={w}x{h}:r={fps}:d={total}[{label}]")
             continue
         video = slot.video
         assert video is not None
         trim_start, _ = video.trim_bounds()
-        delay = max(0.0, video.start_at_sec)
-        visible = _visible_seconds(video, duration)
+        label = _video_label(slot)
         filters.append(
-            f"[{playing[slot.index]}:v]{fill(w, h)}[{label}_scaled]"
+            f"[{playing[slot.index]}:v]{fill(max(1, slot.tile.w), max(1, slot.tile.h))},"
+            f"trim=start={time_arg(trim_start)}:duration={time_arg(_visible_seconds(video, duration))},"
+            f"setpts=PTS-STARTPTS+{time_arg(max(0.0, video.start_at_sec))}/TB[{label}]"
         )
-        filters.append(
-            f"[{label}_scaled]trim=start={time_arg(trim_start)}:duration={time_arg(visible)},"
-            f"setpts=PTS-STARTPTS,"
-            f"tpad=start_duration={time_arg(delay)}:stop_duration={time_arg(duration - delay - visible)}:stop_mode=add,"
-            f"trim=duration={total},setpts=PTS-STARTPTS[{label}]"
-        )
-
-    # Empty tiles go down first so they can never cover a video; then list order, later on top.
-    stacking = sorted(slots, key=lambda slot: (slot.video is not None, slot.index))
-    canvas = "base"
-    for position, slot in enumerate(stacking, start=1):
-        next_canvas = "vstacked" if position == len(stacking) else f"canvas{position}"
-        filters.append(
-            f"[{canvas}][{_video_label(slot)}]overlay=x={slot.x}:y={slot.y}:eof_action=pass[{next_canvas}]"
-        )
-        canvas = next_canvas
+        filters.append(f"[{canvas}][{label}]overlay=x={slot.x}:y={slot.y}:eof_action=pass[{label}_on]")
+        canvas = f"{label}_on"
 
     texts = [text for text in project.texts if text.enabled and text.text.strip()]
     for number, text in enumerate(texts, start=1):

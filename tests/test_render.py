@@ -1,10 +1,13 @@
 """End-to-end checks that really run FFmpeg; skipped when it is not installed."""
 
+import io
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+
+from PIL import Image
 
 from video_combiner.combiner import composer as combiner_composer
 from video_combiner.combiner.project import CombinerProject
@@ -101,6 +104,15 @@ class RenderTest(unittest.TestCase):
         result = load_media(self._out("combined.mp4"))
         self.assertEqual((result.width, result.height, result.has_audio), (640, 360, True))
         self.assertAlmostEqual(result.duration, 3.0, delta=0.15)
+
+    def test_combiner_tile_on_top_does_not_hide_the_one_under_while_its_video_waits(self):
+        project = CombinerProject()
+        project.set_layout(320, 240, [Tile(0, 0, 320, 240, "Under"), Tile(0, 0, 320, 240, "Over")])
+        project.videos += [VideoItem(self.silent), VideoItem(self.bars, start_at_sec=2.0)]
+        Encode(combiner_composer.compose(project), self._out("stacked.mp4")).run()
+        red = Image.open(io.BytesIO(still_frame(self._out("stacked.mp4"), 1.0))).convert("RGB").getpixel((160, 120))
+        self.assertGreater(red[0], 200)
+        self.assertLess(red[1], 60)
 
     def test_failed_encode_raises_and_cancel_removes_the_file(self):
         with self.assertRaises(FFmpegError):

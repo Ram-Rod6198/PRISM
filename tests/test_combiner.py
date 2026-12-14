@@ -57,8 +57,8 @@ class ComposeTest(unittest.TestCase):
         self.assertEqual(args[:6], ["-i", "/videos/a.mp4", "-i", "/videos/b.mp4", "-i", "/videos/silent.mp4"])
         graph = args[args.index("-filter_complex") + 1].split(";")
         self.assertEqual(graph[0], "color=c=black:s=3840x2160:r=30:d=6[base]")
-        # The empty fourth tile goes down first, then the videos in list order.
-        self.assertEqual([part for part in graph if "overlay=" in part][0].split("]")[1], "[v4")
+        # The videos go on in list order; the empty fourth tile adds nothing.
+        self.assertEqual([part.split("]")[1] for part in graph if "overlay=" in part], ["[v1", "[v2", "[v3"])
         self.assertTrue(graph[-1].startswith("[0:a]atrim=start=0:duration=6"))
         self.assertTrue(graph[-1].endswith("[aout]"))
 
